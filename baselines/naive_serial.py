@@ -13,7 +13,10 @@ pre-allocated tensor per request) and the complete absence of batching
 differ.
 
 Run:
-    uvicorn baselines.naive_serial:app --host 0.0.0.0 --port 8001
+    uvicorn baselines.naive_serial:app --host 0.0.0.0 --port 8201
+    # (run.py defaults to 8201, not 8001 -- some RunPod templates run an
+    # nginx process on 8001 that will shadow this server; see run.py's
+    # SERVERS dict comment for the full story)
 """
 
 import asyncio
@@ -55,6 +58,14 @@ async def startup() -> None:
     # anymore.
     app.state.lock = asyncio.Lock()
     app.state.request_counter = 0
+    # High-water mark of reserved_bytes_for_active() across every
+    # per-request cache this server has constructed. A fresh ContiguousKVCache
+    # is created and freed inside every /generate call, so there's no
+    # single long-lived cache object to ask "what was your peak" the way
+    # server.py can ask PagedKVCache -- this accumulator on app.state is
+    # the equivalent for a cache backend that doesn't persist between
+    # requests.
+    app.state.peak_reserved_bytes = 0
 
 
 @app.post("/generate", response_model=GenerateResponse)
@@ -80,6 +91,11 @@ async def generate(req: GenerateRequest) -> GenerateResponse:
         )
 
         logits = model.prefill(torch.tensor(prompt_ids, dtype=torch.long), seq_id, cache)
+        # ContiguousKVCache allocates lazily on first write(), which prefill
+        # just triggered -- this is the first point where reserved_bytes_for_active()
+        # reflects real allocation, and a per-request cache never grows
+        # past this one allocation, so checking once here is enough.
+        app.state.peak_reserved_bytes = max(app.state.peak_reserved_bytes, cache.reserved_bytes_for_active())
         generated = [int(torch.argmax(logits).item())]
         position = len(prompt_ids)
 
@@ -106,7 +122,7 @@ async def health():
 
 @app.get("/memory")
 async def memory():
-    result = {}
+    result = {"cache_peak_reserved_bytes": app.state.peak_reserved_bytes}
     if torch.cuda.is_available():
         result["gpu_peak_bytes_allocated"] = torch.cuda.max_memory_allocated()
         result["gpu_current_bytes_allocated"] = torch.cuda.memory_allocated()
@@ -115,6 +131,7 @@ async def memory():
 
 @app.post("/memory/reset")
 async def memory_reset():
+    app.state.peak_reserved_bytes = 0
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     return {"status": "ok"}

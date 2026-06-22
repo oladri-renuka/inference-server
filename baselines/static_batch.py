@@ -92,6 +92,11 @@ async def startup() -> None:
     app.state.pending: List[_PendingItem] = []
     app.state.lock = asyncio.Lock()
     app.state.batch_counter = 0
+    # See naive_serial.py's identical field for why this lives on app.state
+    # rather than on the cache object: a fresh ContiguousKVCache is built
+    # per BATCH here (shared by every slot in that batch), not per server
+    # lifetime, so nothing persists across batches to ask for its own peak.
+    app.state.peak_reserved_bytes = 0
     app.state.batch_loop_task = asyncio.create_task(_batch_loop())
 
 
@@ -164,6 +169,13 @@ async def _process_batch(batch: List[_PendingItem]) -> None:
             generated=[next_id], position=len(prompt_ids), finished=finished,
         ))
 
+    # All BATCH_SIZE slots' allocations are in by this point and the decode
+    # loop below only ever reuses them (no new slots, no growth past
+    # max_len) -- so this is the batch's true peak, not just a snapshot.
+    app.state.peak_reserved_bytes = max(
+        app.state.peak_reserved_bytes, cache.reserved_bytes_for_active()
+    )
+
     max_tokens_in_batch = max(s.req.max_tokens for s in slots)
     step = 1
     # Every slot is stepped every iteration -- including ones that already
@@ -211,7 +223,7 @@ async def health():
 
 @app.get("/memory")
 async def memory():
-    result = {}
+    result = {"cache_peak_reserved_bytes": app.state.peak_reserved_bytes}
     if torch.cuda.is_available():
         result["gpu_peak_bytes_allocated"] = torch.cuda.max_memory_allocated()
         result["gpu_current_bytes_allocated"] = torch.cuda.memory_allocated()
@@ -220,6 +232,7 @@ async def memory():
 
 @app.post("/memory/reset")
 async def memory_reset():
+    app.state.peak_reserved_bytes = 0
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     return {"status": "ok"}

@@ -53,7 +53,13 @@ def _aggregate_label(runs: List[dict]) -> dict:
     mem_summaries = [r["memory_after"] for r in usable if r.get("memory_after")]
     memory = {}
     if mem_summaries:
-        for key in mem_summaries[0]:
+        # Union of keys across ALL usable runs, not just mem_summaries[0] --
+        # a single run's /memory call transiently failing or racing app
+        # startup shouldn't be able to delete a key that the other runs
+        # have. Each key is still only averaged over the runs that actually
+        # have it (a run missing a key doesn't contribute a phantom 0).
+        all_mem_keys = {key for m in mem_summaries for key in m}
+        for key in all_mem_keys:
             vals = [m[key] for m in mem_summaries if key in m]
             if vals:
                 memory[key] = _median(vals)

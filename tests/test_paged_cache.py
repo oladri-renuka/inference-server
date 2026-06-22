@@ -38,9 +38,16 @@ def make_cache(num_blocks=8):
     )
 
 
-def kv(value: float):
-    k = torch.full((NUM_HEADS, HEAD_DIM), value)
-    v = torch.full((NUM_HEADS, HEAD_DIM), value + 0.5)
+def kv(value):
+    # Force float32 explicitly: torch.full() infers dtype from the Python
+    # type of `value`, and every call site here passes an int (`pos`), so
+    # without this cast it silently builds int64 tensors. The cache itself
+    # is float32, so two independently-built kv() calls compared via
+    # torch.allclose() then raise "Float did not match Long" -- a test-
+    # helper bug, not a cache bug.
+    value = float(value)
+    k = torch.full((NUM_HEADS, HEAD_DIM), value, dtype=torch.float32)
+    v = torch.full((NUM_HEADS, HEAD_DIM), value + 0.5, dtype=torch.float32)
     return k, v
 
 
@@ -166,21 +173,24 @@ def test_blocks_needed_for_step_matches_actual_consumption():
     actually consumes -- this is the invariant the scheduler's pre-check
     relies on to make mid-decode-step OutOfBlocksError structurally
     impossible (see batcher.py run_forever)."""
-    cache = make_cache(num_blocks=8)
-    for pos in range(7):  # fill most of 2 blocks, 1 token short of a 3rd
+    cache = make_cache(num_blocks=8)  # block_size=4
+    for pos in range(8):  # fills exactly 2 full blocks: positions 0-3, 4-7
         cache.write("seq-a", 0, pos, *kv(pos))
     free_before = cache.num_free_blocks
 
-    predicted = cache.blocks_needed_for_step([("seq-a", 7)])
-    cache.write("seq-a", 0, 7, *kv(7))
+    # pos=8 is the first position of a 3rd block -> a crossing, 1 new block.
+    predicted = cache.blocks_needed_for_step([("seq-a", 8)])
+    cache.write("seq-a", 0, 8, *kv(8))
     actual_consumed = free_before - cache.num_free_blocks
     assert predicted == actual_consumed == 1
 
-    predicted_next = cache.blocks_needed_for_step([("seq-a", 8)])
+    # pos=9 still fits in the block pos=8 just allocated (positions 8-11) ->
+    # no crossing, 0 new blocks.
+    predicted_next = cache.blocks_needed_for_step([("seq-a", 9)])
     free_before_next = cache.num_free_blocks
-    cache.write("seq-a", 0, 8, *kv(8))
+    cache.write("seq-a", 0, 9, *kv(9))
     actual_consumed_next = free_before_next - cache.num_free_blocks
-    assert predicted_next == actual_consumed_next == 1
+    assert predicted_next == actual_consumed_next == 0
 
 
 def test_multiple_layers_are_independent():

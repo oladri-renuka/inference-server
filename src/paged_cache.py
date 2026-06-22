@@ -51,6 +51,14 @@ class PagedKVCache:
         self.free_blocks: List[int] = list(range(num_blocks))
         self.block_table: Dict[object, List[int]] = {}
         self.seq_len: Dict[object, int] = {}
+        # High-water mark of blocks-in-use, separate from the instantaneous
+        # free_blocks count. A load test's /memory snapshot is taken AFTER
+        # all requests finish, by which point every sequence has correctly
+        # freed its blocks -- so memory_bytes_in_use() always reads back 0
+        # at exactly the moment anyone checks it. That's not "this cache
+        # used no memory," it's a snapshot-timing artifact. This tracks the
+        # real peak instead.
+        self._peak_blocks_in_use = 0
 
     @property
     def num_free_blocks(self) -> int:
@@ -94,6 +102,8 @@ class PagedKVCache:
                 raise OutOfBlocksError(f"no free blocks available for sequence {seq_id!r}")
             phys_block = self.free_blocks.pop()
             table.append(phys_block)
+            blocks_in_use = self.num_blocks - len(self.free_blocks)
+            self._peak_blocks_in_use = max(self._peak_blocks_in_use, blocks_in_use)
 
     def write(self, seq_id, layer_idx: int, pos: int, k: torch.Tensor, v: torch.Tensor) -> None:
         self._ensure_block(seq_id, pos)
@@ -140,3 +150,18 @@ class PagedKVCache:
         """Total bytes the block pool occupies regardless of usage -- the
         one-time, fixed cost of the pool itself."""
         return self.k_blocks.numel() * self.k_blocks.element_size() * 2
+
+    def peak_memory_bytes_in_use(self) -> int:
+        """High-water mark of memory_bytes_in_use() since the cache was
+        created (or since reset_peak() was last called). Use this, not
+        memory_bytes_in_use(), for an after-the-fact benchmark snapshot --
+        see the _peak_blocks_in_use comment in __init__ for why."""
+        per_block = self.block_size * self.num_heads * self.head_dim * self.k_blocks.element_size()
+        return self._peak_blocks_in_use * per_block * 2 * self.num_layers
+
+    def reset_peak(self) -> None:
+        """Resets the high-water mark to CURRENT usage (not to zero --
+        zeroing unconditionally would understate the peak if called while
+        sequences are still active). Safe to call between benchmark runs,
+        where the previous run's requests have already fully drained."""
+        self._peak_blocks_in_use = self.num_blocks - len(self.free_blocks)

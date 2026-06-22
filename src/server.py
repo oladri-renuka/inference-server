@@ -29,7 +29,7 @@ from src.queue import RequestQueue
 
 MAX_BATCH_SIZE = int(os.environ.get("MAX_BATCH_SIZE", 4))
 BLOCK_SIZE = int(os.environ.get("BLOCK_SIZE", 16))
-NUM_BLOCKS = int(os.environ.get("NUM_BLOCKS", 1024))  # 1024 * 16 = 16,384 tokens of cache capacity
+NUM_BLOCKS = int(os.environ.get("NUM_BLOCKS", 256))  # 256 * 16 = 4,096 tokens of cache capacity -- right-sized for MAX_BATCH_SIZE=4, see paged_cache.py sizing math
 
 app = FastAPI(title="Continuous Batching + Paged KV-Cache Server")
 

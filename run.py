@@ -1,7 +1,7 @@
 """
 Single entry point for this project.
 
-    python run.py serve naive            # just the naive serial baseline, port 8001
+    python run.py serve naive            # just the naive serial baseline, port 8201
     python run.py serve static           # just the static batching baseline, port 8002
     python run.py serve continuous       # the continuous+paged server, port 8000
     python run.py benchmark              # full suite: start each server in turn, run the
@@ -25,7 +25,18 @@ import httpx
 from benchmark import load_test, report
 
 SERVERS = {
-    "naive": {"module": "baselines.naive_serial:app", "port": 8001, "label": "naive_serial"},
+    # Port 8001 is NOT free on every RunPod template -- it was found bound
+    # to an nginx process (likely managed by a supervisor that respawns it)
+    # on at least one pod. That nginx had its own catch-all route that
+    # returned 200 for GET /health, so _wait_for_health() below was fooled
+    # into reporting naive_serial as "healthy" while every real /generate
+    # request was silently being swallowed by nginx instead of reaching
+    # uvicorn -- 0/200 success with no errors in the request log, and zero
+    # uvicorn startup/access-log lines for that server. 8000 and 8002 were
+    # confirmed clear on the same pod; 8201 is chosen to be far from common
+    # service defaults (Jupyter 8888, code-server 8080, TensorBoard 6006,
+    # etc.) rather than guessing 8001 is uniquely cursed.
+    "naive": {"module": "baselines.naive_serial:app", "port": 8201, "label": "naive_serial"},
     "static": {"module": "baselines.static_batch:app", "port": 8002, "label": "static_batch"},
     "continuous": {"module": "src.server:app", "port": 8000, "label": "continuous_paged"},
 }
@@ -75,6 +86,17 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
     for key in servers_to_run:
         spec = SERVERS[key]
         url = f"http://localhost:{spec['port']}"
+
+        # Without this, a leftover run2.json/run3.json from a PREVIOUS
+        # invocation (e.g. one made with a different --runs-per-server or
+        # --long-ratio) silently survives and gets median'd together with
+        # this run's fresh files in report.py's aggregation -- producing a
+        # number that's neither the old experiment nor the new one. Bit us
+        # directly: a --long-ratio 0.0 rerun's numbers didn't change in the
+        # final table because 2 of the 3 "usable" files were stale 0.3 data.
+        for stale in results_dir.glob(f"{spec['label']}_run*.json"):
+            stale.unlink()
+
         proc = _start_server(spec)
         try:
             _wait_for_health(url, timeout_s=args.startup_timeout)
