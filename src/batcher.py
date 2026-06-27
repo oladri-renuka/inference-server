@@ -87,6 +87,8 @@ class ContinuousBatcher:
         self.active.pop(req.request_id, None)
         self.total_finished += 1
         text = self.tokenizer.decode(req.generated_ids, skip_special_tokens=True)
+        if req.stream and req.token_queue is not None:
+            req.token_queue.put_nowait(None)
         if not req.result.done():
             req.result.set_result(text)
 

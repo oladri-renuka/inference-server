@@ -96,6 +96,8 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
         # final table because 2 of the 3 "usable" files were stale 0.3 data.
         for stale in results_dir.glob(f"{spec['label']}_run*.json"):
             stale.unlink()
+        for stale in results_dir.glob(f"{spec['label']}_stream_run*.json"):
+            stale.unlink()
 
         proc = _start_server(spec)
         try:
@@ -115,6 +117,20 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
                       f"{result['throughput_req_per_s']:.2f} req/s, "
                       f"p50={result['latency_percentiles_s']['p50']:.3f}s "
                       f"p95={result['latency_percentiles_s']['p95']:.3f}s")
+
+            if key == "continuous" and args.stream:
+                stream_out = results_dir / f"{spec['label']}_stream_run{run_idx}.json"
+                stream_result = asyncio.run(load_test.run_stream_load_test(
+                    url=url, concurrency=args.concurrency, total_requests=args.total_requests,
+                    long_ratio=args.long_ratio, seed=args.seed, timeout_s=args.request_timeout,
+                ))
+                stream_result["label"] = f"{spec['label']}_stream"
+                stream_out.write_text(json.dumps(stream_result, indent=2))
+                tag = "warmup" if run_idx == 0 else f"run {run_idx}"
+                ttft = stream_result.get("ttft_ms", {})
+                ttft_p50 = ttft.get("p50", float("nan"))
+                print(f"  [{tag} stream] {stream_result['n_success']}/{args.total_requests} ok, "
+                      f"TTFT p50={ttft_p50:.1f}ms")
         finally:
             print(f"stopping {spec['label']} ...")
             proc.terminate()
@@ -152,6 +168,8 @@ def main():
                                help="run 0 is discarded as warmup; median is taken over the rest")
     bench_parser.add_argument("--request-timeout", type=float, default=120.0)
     bench_parser.add_argument("--startup-timeout", type=float, default=180.0)
+    bench_parser.add_argument("--stream", action="store_true", default=True,
+                               help="also run streaming benchmark for continuous server (default: on)")
     bench_parser.set_defaults(func=cmd_benchmark)
 
     args = parser.parse_args()

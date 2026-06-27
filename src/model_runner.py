@@ -28,6 +28,8 @@ def run_prefill(model, cache, req, eos_token_id: int = EOS_TOKEN_ID) -> bool:
     next_id = int(torch.argmax(logits).item())
     req.position = len(req.prompt_ids)
     req.generated_ids.append(next_id)
+    if req.stream and req.token_queue is not None:
+        req.token_queue.put_nowait(next_id)
     return next_id == eos_token_id or len(req.generated_ids) >= req.max_tokens
 
 
@@ -50,6 +52,8 @@ def run_decode_step(model, cache, active_reqs: List, eos_token_id: int = EOS_TOK
         nid = int(next_ids[i].item())
         req.generated_ids.append(nid)
         req.position += 1
+        if req.stream and req.token_queue is not None:
+            req.token_queue.put_nowait(nid)
         if nid == eos_token_id or len(req.generated_ids) >= req.max_tokens:
             finished_ids.append(req.request_id)
     return finished_ids

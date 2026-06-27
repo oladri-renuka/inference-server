@@ -105,6 +105,38 @@ async def _send_one(client: httpx.AsyncClient, url: str, item: dict, semaphore: 
         return record
 
 
+async def _send_one_stream(client: httpx.AsyncClient, url: str, item: dict,
+                           semaphore: asyncio.Semaphore, timeout_s: float) -> dict:
+    async with semaphore:
+        start = time.perf_counter()
+        record = {"idx": item["idx"], "prompt_type": item["prompt_type"],
+                  "max_tokens": item["max_tokens"], "ttft_ms": None}
+        try:
+            async with client.stream(
+                "POST", f"{url}/stream",
+                json={"prompt": item["prompt"], "max_tokens": item["max_tokens"]},
+                timeout=timeout_s,
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    data = json.loads(payload)
+                    if "ttft_ms" in data:
+                        record["ttft_ms"] = data["ttft_ms"]
+            record["latency_s"] = time.perf_counter() - start
+            record["success"] = True
+            record["error"] = None
+        except Exception as exc:  # noqa: BLE001
+            record["latency_s"] = time.perf_counter() - start
+            record["success"] = False
+            record["error"] = repr(exc)
+        return record
+
+
 def _percentile(values: List[float], pct: float) -> float:
     if not values:
         return float("nan")
@@ -134,6 +166,56 @@ async def _get_memory_snapshot(client: httpx.AsyncClient, url: str) -> dict:
         return resp.json()
     except Exception:
         return {}
+
+
+async def run_stream_load_test(url: str, concurrency: int, total_requests: int, long_ratio: float,
+                               seed: int, timeout_s: float) -> dict:
+    plan = build_request_plan(total_requests, long_ratio, seed)
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async with httpx.AsyncClient() as client:
+        try:
+            await client.post(f"{url}/memory/reset", timeout=10.0)
+        except Exception:
+            pass
+        memory_before = await _get_memory_snapshot(client, url)
+
+        start = time.perf_counter()
+        records = await asyncio.gather(*[
+            _send_one_stream(client, url, item, semaphore, timeout_s) for item in plan
+        ])
+        wall_clock_s = time.perf_counter() - start
+
+        memory_after = await _get_memory_snapshot(client, url)
+
+    records = list(records)
+    n_success = sum(1 for r in records if r["success"])
+    n_failed = len(records) - n_success
+
+    ttft_values = [r["ttft_ms"] for r in records if r["success"] and r["ttft_ms"] is not None]
+    ttft_stats = {
+        "count": len(ttft_values),
+        "p50": _percentile(ttft_values, 0.50),
+        "p95": _percentile(ttft_values, 0.95),
+        "mean": statistics.mean(ttft_values) if ttft_values else float("nan"),
+    }
+
+    return {
+        "url": url,
+        "concurrency": concurrency,
+        "total_requests": total_requests,
+        "long_ratio": long_ratio,
+        "seed": seed,
+        "wall_clock_s": wall_clock_s,
+        "throughput_req_per_s": n_success / wall_clock_s if wall_clock_s > 0 else 0.0,
+        "n_success": n_success,
+        "n_failed": n_failed,
+        "latency_percentiles_s": _summarize_latencies(records),
+        "ttft_ms": ttft_stats,
+        "memory_before": memory_before,
+        "memory_after": memory_after,
+        "requests": records,
+    }
 
 
 async def run_load_test(url: str, concurrency: int, total_requests: int, long_ratio: float,

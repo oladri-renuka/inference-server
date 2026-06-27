@@ -12,12 +12,14 @@ Run:
 """
 
 import asyncio
+import json
 import os
 import sys
 import time
 
 import torch
 from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from transformers import GPT2TokenizerFast
 
@@ -86,6 +88,35 @@ async def generate(req: GenerateRequest) -> GenerateResponse:
     return GenerateResponse(text=text, latency_s=time.time() - start)
 
 
+@app.post("/stream")
+async def stream_generate(req: GenerateRequest):
+    """Streaming endpoint: yields tokens as Server-Sent Events."""
+    prompt_ids = app.state.tokenizer.encode(req.prompt)
+    gen_req = app.state.queue.submit(req.prompt, req.max_tokens, prompt_ids, stream=True)
+    tokenizer = app.state.tokenizer
+
+    async def token_generator():
+        start_time = time.perf_counter()
+        first_token_sent = False
+        while True:
+            token_id = await gen_req.token_queue.get()
+            if token_id is None:
+                break
+            if not first_token_sent:
+                ttft = time.perf_counter() - start_time
+                yield f"data: {json.dumps({'ttft_ms': round(ttft * 1000, 2)})}\n\n"
+                first_token_sent = True
+            token_text = tokenizer.decode([token_id])
+            yield f"data: {json.dumps({'token': token_text})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        token_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get("/health")
 async def health():
     batcher = app.state.batcher
@@ -106,10 +137,17 @@ async def health():
 async def memory():
     """Peak memory since the last reset, plus the paged cache's own
     accounting -- used vs. allocated -- for the memory-efficiency
-    comparison against the contiguous baselines (project doc Step 6)."""
+    comparison against the contiguous baselines (project doc Step 6).
+
+    cache_bytes_in_use is an INSTANT snapshot and will read 0 right after a
+    load test finishes (every sequence has already freed its blocks by
+    then) -- that's expected, not a bug. cache_peak_bytes_in_use is the
+    number that actually matters for the cross-server comparison.
+    """
     cache = app.state.cache
     result = {
         "cache_bytes_in_use": cache.memory_bytes_in_use(),
+        "cache_peak_bytes_in_use": cache.peak_memory_bytes_in_use(),
         "cache_pool_bytes_allocated": cache.pool_bytes_allocated(),
     }
     if torch.cuda.is_available():
@@ -120,6 +158,7 @@ async def memory():
 
 @app.post("/memory/reset")
 async def memory_reset():
+    app.state.cache.reset_peak()
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     return {"status": "ok"}

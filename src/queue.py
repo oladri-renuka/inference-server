@@ -32,6 +32,8 @@ class GenerationRequest:
     result: "asyncio.Future" = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
+    stream: bool = False
+    token_queue: Optional["asyncio.Queue"] = field(default=None, repr=False)
 
     # mutated by model_runner.py as generation proceeds
     generated_ids: List[int] = field(default_factory=list)
@@ -42,8 +44,12 @@ class RequestQueue:
     def __init__(self):
         self._pending: Deque[GenerationRequest] = deque()
 
-    def submit(self, prompt: str, max_tokens: int, prompt_ids: List[int]) -> GenerationRequest:
-        req = GenerationRequest(prompt=prompt, max_tokens=max_tokens, prompt_ids=prompt_ids)
+    def submit(self, prompt: str, max_tokens: int, prompt_ids: List[int],
+               stream: bool = False) -> GenerationRequest:
+        req = GenerationRequest(prompt=prompt, max_tokens=max_tokens, prompt_ids=prompt_ids,
+                                stream=stream)
+        if stream:
+            req.token_queue = asyncio.Queue()
         self._pending.append(req)
         return req
 

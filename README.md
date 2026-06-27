@@ -199,7 +199,10 @@ support, which differ by design (8 vs. a dynamically-admitted pool).
 4. **Greedy decoding only.** No sampling, by design — keeps benchmark
    runs deterministic and comparable across servers without seed noise.
 5. **Scope is frozen to batching and paging on one model** (GPT-2-124M).
-   No quantization, no speculative decoding, no model swapping.
+   No quantization, no speculative decoding, no model swapping. Extending
+   to multiple models would require per-model block pools and a cross-model
+   scheduler, which is a different architectural problem from the one this
+   project addresses.
 
 ## Running It
 
@@ -282,3 +285,41 @@ python run.py serve continuous     # port 8000
 curl -X POST localhost:8000/generate -H 'Content-Type: application/json' \
      -d '{"prompt": "The history of computing", "max_tokens": 50}'
 ```
+
+### Streaming (SSE)
+
+The continuous server exposes a `/stream` endpoint that yields tokens as
+Server-Sent Events, so TTFT (time to first token) is decoupled from total
+latency:
+
+```bash
+curl -X POST localhost:8000/stream \
+     -H "Content-Type: application/json" \
+     -d '{"prompt": "The history of computing", "max_tokens": 50}' \
+     --no-buffer
+```
+
+Each event is a JSON object on a `data:` line:
+
+| Event | Meaning |
+|---|---|
+| `{"ttft_ms": 42.3}` | First event — server-measured time to first token |
+| `{"token": " the"}` | One decoded token |
+| `[DONE]` | Stream complete |
+
+The benchmark harness measures TTFT automatically when `--stream` is
+passed (on by default). Results appear in a separate "Time to First
+Token" table in `results/comparison.md`.
+
+| Endpoint | TTFT | Total latency |
+|---|---|---|
+| `/generate` | = total latency (worst case) | full decode time |
+| `/stream` | time to first token only | same total decode time |
+
+*Actual TTFT numbers will be filled in after running `python run.py benchmark`
+on a GPU — see `results/comparison.md` for the measured values.*
+
+Streaming does not change total latency — the same continuous batcher
+processes the request. What changes is perceived responsiveness: the
+client sees the first token after one prefill + one decode step instead
+of waiting for the entire sequence to complete.

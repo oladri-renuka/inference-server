@@ -64,6 +64,15 @@ def _aggregate_label(runs: List[dict]) -> dict:
             if vals:
                 memory[key] = _median(vals)
 
+    ttft_runs = [r["ttft_ms"] for r in usable if "ttft_ms" in r and r["ttft_ms"]]
+    ttft = {}
+    if ttft_runs:
+        ttft = {
+            "p50_ms": _median([t["p50"] for t in ttft_runs]),
+            "p95_ms": _median([t["p95"] for t in ttft_runs]),
+            "mean_ms": _median([t["mean"] for t in ttft_runs]),
+        }
+
     return {
         "n_runs_used": len(usable),
         "n_runs_total": len(runs),
@@ -73,6 +82,7 @@ def _aggregate_label(runs: List[dict]) -> dict:
         "p99_s": p99,
         "n_failed_total": n_failed,
         "memory": memory,
+        "ttft": ttft,
     }
 
 
@@ -94,6 +104,18 @@ def format_markdown(report: dict) -> str:
             f"| {label} | {r['throughput_req_per_s']:.2f} | {r['p50_s']:.3f} | "
             f"{r['p95_s']:.3f} | {r['p99_s']:.3f} | {r['n_failed_total']} |"
         )
+
+    has_ttft = any(report[label].get("ttft") for label in labels)
+    if has_ttft:
+        lines.append("\n## Time to First Token (Streaming)\n")
+        lines.append("| Server | TTFT p50 (ms) | TTFT p95 (ms) | TTFT mean (ms) |")
+        lines.append("|---|---|---|---|")
+        for label in labels:
+            t = report[label].get("ttft", {})
+            if t:
+                lines.append(f"| {label} | {t['p50_ms']:.1f} | {t['p95_ms']:.1f} | {t['mean_ms']:.1f} |")
+            else:
+                lines.append(f"| {label} | n/a | n/a | n/a |")
 
     has_memory = any(report[label]["memory"] for label in labels)
     if has_memory:
