@@ -311,15 +311,28 @@ The benchmark harness measures TTFT automatically when `--stream` is
 passed (on by default). Results appear in a separate "Time to First
 Token" table in `results/comparison.md`.
 
-| Endpoint | TTFT | Total latency |
+| Endpoint | TTFT p50 | Total latency p50 |
 |---|---|---|
-| `/generate` | = total latency (worst case) | full decode time |
-| `/stream` | time to first token only | same total decode time |
+| `/generate` | = total latency (8.2s) | 8.2s |
+| `/stream` | 6,222 ms (under load) | 8.4s |
 
-*Actual TTFT numbers will be filled in after running `python run.py benchmark`
-on a GPU — see `results/comparison.md` for the measured values.*
+Under the benchmark's `concurrency=20` load (20 clients, 4 batch slots),
+the measured TTFT p50 of 6.2s is dominated by queue wait — most requests
+spend seconds waiting for a batch slot before admission. At low
+concurrency (1-2 clients), TTFT drops to prefill + one decode step
+(tens of ms), which is the scenario where streaming's UX benefit is most
+visible: the user sees the first token almost instantly instead of
+waiting for the full sequence.
 
 Streaming does not change total latency — the same continuous batcher
 processes the request. What changes is perceived responsiveness: the
 client sees the first token after one prefill + one decode step instead
 of waiting for the entire sequence to complete.
+
+**TTFT under load (T4, `concurrency=20`, `total_requests=200`):**
+
+| Metric | Value |
+|---|---|
+| TTFT p50 | 6,222 ms |
+| TTFT p95 | 9,501 ms |
+| TTFT mean | 6,398 ms |
